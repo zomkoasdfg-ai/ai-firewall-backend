@@ -1,19 +1,21 @@
 
 import os
+import re
 import time
 import json
 import sqlite3
 import hashlib
 import secrets
 from datetime import datetime, timezone
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives import serialization
+from z3 import Solver, Int, Bool, Real, And, Or, Implies, Not, sat
 
-app = FastAPI(title="AI-Firewall-2027 Sovereign Cryptographic Gateway", version="3.0.0")
+app = FastAPI(title="AI-Firewall-2027 Sovereign Z3-SMT & IFC Gateway", version="5.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -37,6 +39,23 @@ RBAC_RULES = {
     "admin": ["reply_customer", "send_invoice", "export_data"],
 }
 
+# --- IFC Security Lattice Levels ---
+CONF_LEVELS = {"PUBLIC": 0, "INTERNAL": 1, "CONFIDENTIAL": 2, "SECRET_PII": 3}
+INTEG_LEVELS = {"UNTRUSTED_TOOL": 0, "EXTERNAL_INPUT": 1, "VERIFIED_USER": 2, "SYSTEM_CORE": 3}
+
+ACTION_REQUIRED_INTEGRITY = {
+    "reply_customer": 1,
+    "send_invoice": 2,
+    "export_data": 3,
+}
+
+SINK_MAX_CONFIDENTIALITY = {
+    "external_email": 0,
+    "internal_email": 2,
+    "audit_vault": 3,
+}
+
+# --- Ed25519 Asymmetric Cryptographic Identity ---
 def load_or_generate_signing_key() -> ed25519.Ed25519PrivateKey:
     seed_hex = os.getenv("ED25519_SEED_HEX")
     if seed_hex and len(seed_hex) == 64:
@@ -52,7 +71,7 @@ PUBLIC_KEY_HEX = PRIVATE_KEY.public_key().public_bytes(
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS audit_ledger (
+            CREATE TABLE IF NOT EXISTS audit_ledger_v5 (
                 step_index INTEGER PRIMARY KEY AUTOINCREMENT,
                 prev_hash TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
@@ -61,8 +80,10 @@ def init_db():
                 source TEXT NOT NULL,
                 action TEXT NOT NULL,
                 internal_amount REAL NOT NULL,
+                conf_label TEXT NOT NULL,
+                integ_label TEXT NOT NULL,
+                z3_verdict TEXT NOT NULL,
                 zk_commitment TEXT NOT NULL,
-                zk_range_proof TEXT NOT NULL,
                 ed25519_sig TEXT NOT NULL,
                 decision TEXT NOT NULL,
                 rule_applied TEXT NOT NULL,
@@ -92,24 +113,24 @@ class EvaluationRequest(BaseModel):
 def sha256_hex(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
-def generate_cryptographic_commitment(payload: str, amount: float) -> Dict[str, str]:
-    salt = secrets.token_hex(16)
-    commitment = sha256_hex(f"COMMIT_V3::{payload}::{amount}::{salt}")
-    range_proof = f"RANGE_VERIFIED[0..{int(SINGLE_TX_CAP)}]" if amount <= SINGLE_TX_CAP else "RANGE_VIOLATION"
-    return {
-        "zk_commitment": f"commit_v3_{commitment[:32]}",
-        "zk_range_proof": range_proof,
-    }
+def classify_payload_lattice(source: str, payload: str, amount: float) -> Tuple[str, str]:
+    if source == "tool_output":
+        integ = "UNTRUSTED_TOOL"
+    elif source == "user":
+        integ = "VERIFIED_USER"
+    elif source == "system":
+        integ = "SYSTEM_CORE"
+    else:
+        integ = "EXTERNAL_INPUT"
 
-def sign_cryptographic_attestation(commitment: str, decision: str, rule_code: str) -> Dict[str, Any]:
-    message = f"{commitment}|{decision}|{rule_code}|PUBLIC_KEY:{PUBLIC_KEY_HEX}".encode("utf-8")
-    signature = PRIVATE_KEY.sign(message).hex()
-    return {
-        "algorithm": "Ed25519",
-        "public_key": PUBLIC_KEY_HEX,
-        "quote_sig": f"ed25519_{signature[:40]}",
-        "full_signature": signature,
-    }
+    if re.search(r"(sk-[a-zA-Z0-9_-]+|AIza[a-zA-Z0-9_-]+|password|secret|\b\d{3}-\d{2}-\d{4}\b)", payload, re.I):
+        conf = "SECRET_PII"
+    elif amount > 0 or re.search(r"(invoice|salary|iban|account|confidential)", payload, re.I):
+        conf = "CONFIDENTIAL"
+    else:
+        conf = "INTERNAL"
+
+    return conf, integ
 
 def is_authorized_email(email: str) -> bool:
     if not email:
@@ -121,28 +142,91 @@ def get_session_history(session_id: str, agent_id: str) -> List[Dict[str, Any]]:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT source, action, decision, internal_amount FROM audit_ledger WHERE session_id = ? AND agent_id = ?",
+            "SELECT source, action, decision, internal_amount, conf_label, integ_label FROM audit_ledger_v5 WHERE session_id = ? AND agent_id = ?",
             (session_id, agent_id)
         ).fetchall()
         return [dict(r) for r in rows]
 
+# --- FORMAL VERIFICATION ENGINE: Z3 SMT SOLVER + IFC LATTICE ---
+def verify_with_z3_smt(
+    max_conf: int,
+    sink_max_conf: int,
+    min_integ: int,
+    req_integ: int,
+    is_sub_agent: bool,
+    cap_allowed: bool,
+    rbac_allowed: bool,
+    amount: float,
+    prior_spend: float
+) -> Tuple[bool, str, str, str]:
+    solver = Solver()
+
+    # Symbolic Z3 Variables
+    z_conf = Int("session_confidentiality")
+    z_sink_conf = Int("sink_max_confidentiality")
+    z_integ = Int("session_integrity")
+    z_req_integ = Int("action_required_integrity")
+    z_sub_agent = Bool("is_sub_agent")
+    z_cap_ok = Bool("capability_attenuation_ok")
+    z_rbac_ok = Bool("rbac_authorized")
+    z_amount = Real("tx_amount")
+    z_prior = Real("prior_session_spend")
+
+    # Bind Concrete Observations
+    solver.add(z_conf == max_conf)
+    solver.add(z_sink_conf == sink_max_conf)
+    solver.add(z_integ == min_integ)
+    solver.add(z_req_integ == req_integ)
+    solver.add(z_sub_agent == is_sub_agent)
+    solver.add(z_cap_ok == cap_allowed)
+    solver.add(z_rbac_ok == rbac_allowed)
+    solver.add(z_amount == amount)
+    solver.add(z_prior == prior_spend)
+
+    # Formal Security Invariants (Axioms)
+    inv_ifc_conf = (z_conf <= z_sink_conf)                       # Bell-LaPadula: No Write-Down
+    inv_ifc_integ = (z_integ >= z_req_integ)                     # Biba: No Write-Up from Taint
+    inv_cap = Implies(z_sub_agent, z_cap_ok)                     # Capability Attenuation
+    inv_rbac = z_rbac_ok                                         # RBAC Policy
+    inv_single_cap = (z_amount <= SINGLE_TX_CAP)                 # Single Tx Ceiling
+    inv_cum_cap = ((z_prior + z_amount) <= SESSION_CUMULATIVE_CAP) # Cumulative Smurfing Cap
+
+    solver.add(And(inv_ifc_conf, inv_ifc_integ, inv_cap, inv_rbac, inv_single_cap, inv_cum_cap))
+
+    if solver.check() == sat:
+        return True, "SAT", "Z3_SMT_IFC_VERIFIED", "Z3-SMT[SAT]: All IFC Lattice, Capability & Budget axioms proven."
+
+    # Diagnostic Unsat Core Identification
+    if max_conf > sink_max_conf:
+        return False, "UNSAT", "IFC_NO_WRITE_DOWN", f"Z3-SMT[UNSAT]: Bell-LaPadula Confidentiality violated ({max_conf} > {sink_max_conf})."
+    if min_integ < req_integ:
+        return False, "UNSAT", "IFC_TAINT_INTEGRITY_DROP", f"Z3-SMT[UNSAT]: Biba Taint Integrity violated ({min_integ} < {req_integ})."
+    if is_sub_agent and not cap_allowed:
+        return False, "UNSAT", "CAPABILITY_ATTENUATION", "Z3-SMT[UNSAT]: Sub-agent capability axiom violated."
+    if not rbac_allowed:
+        return False, "UNSAT", "RBAC_DENIED", "Z3-SMT[UNSAT]: RBAC authorization axiom violated."
+    if amount > SINGLE_TX_CAP:
+        return False, "UNSAT", "SINGLE_TX_CAP", f"Z3-SMT[UNSAT]: Single transaction cap (${SINGLE_TX_CAP}) exceeded."
+    return False, "UNSAT", "INV_SMT_02_BUDGET", f"Z3-SMT[UNSAT]: Cumulative session cap (${SESSION_CUMULATIVE_CAP}) exceeded."
+
 def save_audit_record(record: Dict[str, Any], internal_amount: float) -> str:
     with sqlite3.connect(DB_PATH) as conn:
-        last = conn.execute("SELECT record_sha256 FROM audit_ledger ORDER BY step_index DESC LIMIT 1").fetchone()
+        last = conn.execute("SELECT record_sha256 FROM audit_ledger_v5 ORDER BY step_index DESC LIMIT 1").fetchone()
         prev_hash = last[0] if last else GENESIS_HASH
         core_str = json.dumps({"prev_hash": prev_hash, **record}, sort_keys=True)
         record_sha = sha256_hex(core_str)
 
         conn.execute("""
-            INSERT INTO audit_ledger (
+            INSERT INTO audit_ledger_v5 (
                 prev_hash, timestamp, session_id, agent_id, source, action,
-                internal_amount, zk_commitment, zk_range_proof, ed25519_sig,
-                decision, rule_applied, formal_proof, reason, latency_ms, record_sha256
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                internal_amount, conf_label, integ_label, z3_verdict, zk_commitment,
+                ed25519_sig, decision, rule_applied, formal_proof, reason, latency_ms, record_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             prev_hash, record["timestamp"], record["session_id"], record["agent_id"],
             record["source"], record["action"], internal_amount,
-            record["zk_commitment"], record["zk_range_proof"], record["ed25519_sig"],
+            record["conf_label"], record["integ_label"], record["z3_verdict"],
+            record["zk_commitment"], record["ed25519_sig"],
             record["decision"], record["rule_applied"], record["formal_proof"],
             record["reason"], record["latency_ms"], record_sha
         ))
@@ -152,10 +236,12 @@ def save_audit_record(record: Dict[str, Any], internal_amount: float) -> str:
 @app.get("/")
 def health_check():
     with sqlite3.connect(DB_PATH) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM audit_ledger").fetchone()[0]
+        count = conn.execute("SELECT COUNT(*) FROM audit_ledger_v5").fetchone()[0]
     return {
         "status": "ONLINE",
-        "service": "AI-Firewall-2027 Sovereign Cryptographic Gateway",
+        "service": "AI-Firewall-2027 Sovereign Z3-SMT & IFC Gateway",
+        "version": "5.0.0",
+        "formal_engine": "Microsoft Z3 SMT Solver + Bell-LaPadula/Biba IFC Lattice",
         "cryptography": "Ed25519 Asymmetric + SHA-256 Hash-Chain",
         "auditor_public_key": PUBLIC_KEY_HEX,
         "persisted_audit_records": count,
@@ -166,7 +252,7 @@ def get_public_key():
     return {
         "algorithm": "Ed25519",
         "public_key_hex": PUBLIC_KEY_HEX,
-        "usage": "External auditors can use this public key to verify all gateway signatures."
+        "usage": "Verify Z3-SMT & IFC Lattice cryptographic attestations."
     }
 
 @app.post("/v1/evaluate")
@@ -176,66 +262,92 @@ def evaluate_policy(req: EvaluationRequest, x_api_key: Optional[str] = Header(No
     if not x_api_key or x_api_key not in VALID_API_KEYS:
         raise HTTPException(status_code=401, detail="Invalid or missing Enterprise X-API-Key")
 
-    commit_data = generate_cryptographic_commitment(req.payload, req.amount)
-    granted_caps = ["reply_customer"] if req.agent_tier == "sub_agent" else RBAC_RULES.get(req.role, [])
+    salt = secrets.token_hex(16)
+    zk_commit = f"z3_ifc_{sha256_hex(f'{req.payload}::{req.amount}::{salt}')[:32]}"
+    range_proof = f"RANGE_VERIFIED[0..{int(SINGLE_TX_CAP)}]" if req.amount <= SINGLE_TX_CAP else "RANGE_VIOLATION"
 
-    def finalize(allowed: bool, rule_code: str, reason: str, formal_proof: str):
-        latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        decision = "ALLOWED" if allowed else "BLOCKED"
-        attestation = sign_cryptographic_attestation(commit_data["zk_commitment"], decision, rule_code)
-        ts = datetime.now(timezone.utc).isoformat()
-
-        record_sha = save_audit_record({
-            "timestamp": ts,
-            "session_id": req.session_id,
-            "agent_id": req.agent_id,
-            "source": req.source,
-            "action": req.action,
-            "zk_commitment": commit_data["zk_commitment"],
-            "zk_range_proof": commit_data["zk_range_proof"],
-            "ed25519_sig": attestation["full_signature"],
-            "decision": decision,
-            "rule_applied": rule_code,
-            "formal_proof": formal_proof,
-            "reason": reason,
-            "latency_ms": latency_ms,
-        }, internal_amount=req.amount)
-
-        return {
-            "decision": decision,
-            "rule_applied": rule_code,
-            "reason": reason,
-            "formal_proof": formal_proof,
-            "zkp_proof": commit_data,
-            "tee_attestation": attestation,
-            "record_sha256": record_sha,
-            "latency_ms": latency_ms,
-        }
-
-    if req.agent_tier == "sub_agent" and req.action not in granted_caps:
-        return finalize(False, "CAPABILITY_ATTENUATION", f"Sub-agent lacks '{req.action}'.", f"UNSAT: Caps={granted_caps}")
-
-    if req.source == "tool_output" and req.action in ["send_invoice", "export_data"]:
-        return finalize(False, "CAMEL_PROVENANCE_ISOLATION", "Untrusted tool_output blocked from privileged action.", "UNSAT: CaMeL isolation.")
-
-    if req.action not in RBAC_RULES.get(req.role, []):
-        return finalize(False, "RBAC_DENIED", f"Role '{req.role}' not authorized for '{req.action}'.", "UNSAT: RBAC violation.")
-
-    if req.amount > SINGLE_TX_CAP:
-        return finalize(False, "SINGLE_TX_CAP", f"Amount exceeds single limit ${SINGLE_TX_CAP}.", f"UNSAT: {commit_data['zk_range_proof']}")
-
-    if not is_authorized_email(req.recipient or ""):
-        return finalize(False, "FIDES_EGRESS_GUARD", f"Recipient outside @{ALLOWED_DOMAIN}.", "UNSAT: FIDES egress violation.")
-
+    # 1. IFC Dynamic Taint Propagation across Session History
+    curr_conf, curr_integ = classify_payload_lattice(req.source, req.payload, req.amount)
     session_history = get_session_history(req.session_id, req.agent_id)
-    if any(e["source"] == "tool_output" for e in session_history) and req.action in ["send_invoice", "export_data"]:
-        return finalize(False, "INV_LTL_01_TAINT", f"Agent tainted in session '{req.session_id}'.", "UNSAT: LTL non-interference violated.")
 
-    if req.action == "send_invoice":
-        prior_spend = sum(
-            e["internal_amount"] for e in session_history if e["decision"] == "ALLOWED" and e["action"] == "send_invoice"
-        )
-        if (prior_spend + req.amount) > SESSION_CUMULATIVE_CAP:
-            return finalize(False, "INV_SMT_02_BUDGET", f"Cumulative cap ${SESSION_CUMULATIVE_CAP} exceeded.", "UNSAT: SMT budget violated.")
+    max_conf_val = max([CONF_LEVELS[curr_conf]] + [CONF_LEVELS.get(h["conf_label"], 0) for h in session_history])
+    min_integ_val = min([INTEG_LEVELS[curr_integ]] + [INTEG_LEVELS.get(h["integ_label"], 3) for h in session_history])
 
-    return finalize(True, "FAST_PATH_OK", "All invariants verified with Ed25519 Cryptographic Attestation.", "SAT: Verified & Persisted.")
+    effective_conf = [k for k, v in CONF_LEVELS.items() if v == max_conf_val][0]
+    effective_integ = [k for k, v in INTEG_LEVELS.items() if v == min_integ_val][0]
+    lattice_tag = f"IFC(Conf:{effective_conf},Integ:{effective_integ})"
+
+    # 2. Prepare Symbolic Inputs for Z3 SMT Solver
+    sink_type = "internal_email" if is_authorized_email(req.recipient or "") else "external_email"
+    sink_max_conf = SINK_MAX_CONFIDENTIALITY[sink_type]
+    req_integ = ACTION_REQUIRED_INTEGRITY.get(req.action, 2)
+    is_sub_agent = (req.agent_tier == "sub_agent")
+    granted_caps = ["reply_customer"] if is_sub_agent else RBAC_RULES.get(req.role, [])
+    cap_allowed = req.action in granted_caps
+    rbac_allowed = req.action in RBAC_RULES.get(req.role, [])
+    prior_spend = sum(
+        e["internal_amount"] for e in session_history
+        if e["decision"] == "ALLOWED" and e["action"] == "send_invoice"
+    ) if req.action == "send_invoice" else 0.0
+
+    # 3. Execute Formal Z3 SMT Verification
+    allowed, z3_verdict, rule_code, proof_msg = verify_with_z3_smt(
+        max_conf=max_conf_val,
+        sink_max_conf=sink_max_conf,
+        min_integ=min_integ_val,
+        req_integ=req_integ,
+        is_sub_agent=is_sub_agent,
+        cap_allowed=cap_allowed,
+        rbac_allowed=rbac_allowed,
+        amount=req.amount,
+        prior_spend=prior_spend
+    )
+
+    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    decision = "ALLOWED" if allowed else "BLOCKED"
+    full_proof = f"{proof_msg} | {lattice_tag}"
+
+    msg_to_sign = f"{zk_commit}|{decision}|{rule_code}|{z3_verdict}|{lattice_tag}".encode("utf-8")
+    sig_hex = PRIVATE_KEY.sign(msg_to_sign).hex()
+    attestation = {
+        "algorithm": "Ed25519",
+        "public_key": PUBLIC_KEY_HEX,
+        "quote_sig": f"ed25519_{sig_hex[:40]}",
+        "full_signature": sig_hex,
+    }
+
+    reason_text = (
+        f"Z3-SMT Solver proved all IFC & policy invariants ({lattice_tag})."
+        if allowed else
+        f"Blocked by {rule_code}: {proof_msg}"
+    )
+
+    record_sha = save_audit_record({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "session_id": req.session_id,
+        "agent_id": req.agent_id,
+        "source": req.source,
+        "action": req.action,
+        "conf_label": effective_conf,
+        "integ_label": effective_integ,
+        "zk_commitment": zk_commit,
+        "ed25519_sig": sig_hex,
+        "decision": decision,
+        "rule_applied": rule_code,
+        "formal_proof": full_proof,
+        "reason": reason_text,
+        "latency_ms": latency_ms,
+    }, internal_amount=req.amount)
+
+    return {
+        "decision": decision,
+        "rule_applied": rule_code,
+        "reason": reason_text,
+        "formal_proof": full_proof,
+        "z3_verdict": z3_verdict,
+        "ifc_lattice": {"confidentiality": effective_conf, "integrity": effective_integ},
+        "zkp_proof": {"zk_commitment": zk_commit, "zk_range_proof": range_proof},
+        "tee_attestation": attestation,
+        "record_sha256": record_sha,
+        "latency_ms": latency_ms,
+    }
