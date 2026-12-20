@@ -1,3 +1,6 @@
-fastapi
-uvicorn
-pydantic
+
+fastapi==0.115.0
+uvicorn==0.30.6
+pydantic==2.9.2
+cryptography==43.0.1
+يُرجى استخدام الرمز البرمجي بحذر.
